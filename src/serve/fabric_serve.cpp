@@ -557,6 +557,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
                      s.dflash_draft_batch ? 1 : 0, s.dflash_depth);
   out += ",\"dfw\":";
   append_json_string(&out, s.dflash_weights);
+  out += std::format(",\"xshare\":{},\"xkeep\":{}", s.expert_share, s.expert_share_keep);
   out += std::format(",\"pfg\":{}", s.prefill_group ? 1 : 0);
   out += std::format(",\"l2p\":{},\"l2m\":{},\"l2w\":{},\"l2bw\":{}", s.l2_prefetch ? 1 : 0, s.l2_prefetch_merge ? 1 : 0,
                      s.l2_prefetch_window_mib, s.l2_prefetch_boundary_window_mib);
@@ -920,6 +921,9 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (v.find("dfvg")) s.dflash_verify_graph = flag("dfvg");
     if (v.find("dfdb")) s.dflash_draft_batch = flag("dfdb");
     if (const dgpp::minijson::Value* dfdp = v.find("dfdp")) s.dflash_depth = static_cast<int>(dfdp->as_int());
+    // Expert sharing (lossy, opt-in): records before it carry none (off).
+    if (const dgpp::minijson::Value* xs = v.find("xshare")) s.expert_share = static_cast<int>(xs->as_int());
+    if (const dgpp::minijson::Value* xk = v.find("xkeep")) s.expert_share_keep = static_cast<int>(xk->as_int());
     // Records before 2026-10-05 carry no drafter weight format: the checkpoint's.
     if (const dgpp::minijson::Value* dfw = v.find("dfw")) s.dflash_weights = std::string(dfw->as_string());
     if (s.dflash_weights != "checkpoint" && s.dflash_weights != "fp8")

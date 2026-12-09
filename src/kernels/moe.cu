@@ -17,6 +17,7 @@
 #include "kernels/fp8_gemv.cuh"
 #include "kernels/packq_gemv.cuh"
 #include "kernels/packq_a8_gemv.cuh"
+#include "models/expert_share.hpp"
 
 namespace dgpp {
 namespace {
@@ -475,9 +476,15 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
     const int j = s - t * (top_k + 1);
     // Keep the routed prefix (including its holes) ahead of shared slots.
     // A distinct padding key also keeps a hole out of an EXL3 expert run.
+    // A negative id is a route hole (launch_moe_share_routes): a padding
+    // slot of a live row.
     const bool pad = positions && positions[t] < 0;
-    if (j == top_k) keys[s] = n_experts + 1 + static_cast<int>(pad);
-    else keys[s] = pad ? n_experts : ids[static_cast<size_t>(t) * top_k + j];
+    if (j == top_k) {
+      keys[s] = n_experts + 1 + static_cast<int>(pad);
+    } else {
+      const int id = pad ? -1 : ids[static_cast<size_t>(t) * top_k + j];
+      keys[s] = id < 0 ? n_experts : id;
+    }
   }
   __syncthreads();
   if (s < slots) {
@@ -695,9 +702,13 @@ __global__ void moe_slot_accum_kernel(
   const int64_t base = t * (K + 1);  // routed slots + shared, per token
 
   float a = 0.f;
-  for (int j = 0; j < K; ++j)
-    a = __fmaf_rn(weights[static_cast<size_t>(t) * K + j],
-                  contrib[static_cast<size_t>(base + j) * hidden + c], a);
+  // A zero weight adds nothing (a is never -0, so fma(0, y, a) == a for a
+  // finite y): it is skipped, so a slot that never ran — a route hole of
+  // launch_moe_share_routes — is never read into the sum.
+  for (int j = 0; j < K; ++j) {
+    const float w = weights[static_cast<size_t>(t) * K + j];
+    if (w != 0.f) a = __fmaf_rn(w, contrib[static_cast<size_t>(base + j) * hidden + c], a);
+  }
   a = __fmaf_rn(1.0f, contrib[static_cast<size_t>(base + K) * hidden + c], a);
   out[t * hidden + c] = float_to_bf16_bits(a);
 }
@@ -720,9 +731,10 @@ __global__ void moe_slot_accum_routed_f32_kernel(
   const int K = top_k;
   const int64_t base = t * (K + 1);  // the slot layout keeps its shared slot
   float a = 0.f;
-  for (int j = 0; j < K; ++j)
-    a = __fmaf_rn(weights[static_cast<size_t>(t) * K + j],
-                  contrib[static_cast<size_t>(base + j) * hidden + c], a);
+  for (int j = 0; j < K; ++j) {  // a zero weight skipped (moe_slot_accum_kernel)
+    const float w = weights[static_cast<size_t>(t) * K + j];
+    if (w != 0.f) a = __fmaf_rn(w, contrib[static_cast<size_t>(base + j) * hidden + c], a);
+  }
   out[t * hidden + c] = a;
 }
 
@@ -1040,6 +1052,321 @@ void launch_moe_hash_routes(const int64_t* tokens, const int32_t* tid2eid,
   moe_hash_routes_kernel<<<static_cast<unsigned>((n_tokens + 63) / 64), 64, 0, stream>>>(
       tokens, tid2eid, scores, ids, weights, n_tokens, vocab, cfg.n_experts, cfg.top_k,
       cfg.routed_scaling_factor, cfg.norm_topk_prob ? 1 : 0);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+namespace {
+// Expert sharing (models/expert_share.hpp has the rule; this is its device
+// form). One block per row; the block of a request's first live row does
+// the request's work, every other block returns after the leader test.
+// A warp per row recomputes the router's softmax in its op order (the row
+// held in registers, lane-strided: expert lane + 32 k) and its first
+// candidates by logit, ties to the lower id (the keys above a bound pooled
+// and ranked); warp 0 folds the rows' top-k probabilities into
+// the score row in row order; the block selects the budget; a warp per row
+// rewrites its route when it changed. A changed row's unfilled slots get
+// id -1 and weight 0: the slot order skips them like padding and the
+// accumulations skip zero weights, so they cost no expert read and add
+// nothing.
+constexpr int kShareThreads = 256;
+constexpr int kShareWarps = kShareThreads / 32;
+constexpr int kShareCandidates = kExpertShareCandidates;
+constexpr int kSharePerLane = 16;  // n_experts <= 512
+// A warp's candidate pool: the keys at or above the n_cand-th greatest lane
+// maximum — at most n_cand lanes' sixteen keys.
+constexpr int kSharePool = kShareCandidates * kSharePerLane;
+constexpr size_t kSharePoolBytes = size_t{kShareWarps} * kSharePool * 8;
+
+size_t share_smem_bytes(int n_experts, int tokens) {
+  return static_cast<size_t>(n_experts) * 12 + static_cast<size_t>(tokens) * (4 + kShareCandidates * 8);
+}
+
+// An unsigned key in the floats' order (-0.0 taken as +0.0); 0 is below
+// every float's key and marks "no candidate".
+__device__ __forceinline__ unsigned share_order_key(float x) {
+  const unsigned u = __float_as_uint(x == 0.f ? 0.f : x);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__global__ __launch_bounds__(kShareThreads) void moe_share_routes_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+    const int64_t* __restrict__ positions, const int32_t* __restrict__ requests, float* __restrict__ probs_out,
+    int tokens, int n_experts, int top_k, int budget, int keep, float routed_scaling_factor, int norm_topk) {
+  dgpp_pdl_wait();
+  const int n_cand = min(kShareCandidates, n_experts);
+  extern __shared__ __align__(16) unsigned char share_smem[];
+  float* s_score = reinterpret_cast<float*>(share_smem);         // [E]
+  int* s_flag = reinterpret_cast<int*>(s_score + n_experts);     // [E] 1 union, 2 core, 4 selected
+  int* s_extra = s_flag + n_experts;                              // [E] non-core candidates
+  int* s_members = s_extra + n_experts;                           // [tokens]
+  int* s_cand = s_members + tokens;                               // [tokens][C]
+  float* s_candp = reinterpret_cast<float*>(s_cand + static_cast<size_t>(tokens) * kShareCandidates);
+  __shared__ unsigned s_pool[kShareWarps * kSharePool];
+  __shared__ float s_poolv[kShareWarps * kSharePool];
+  __shared__ int s_n, s_uni, s_core, s_nextra;
+  const int lead = blockIdx.x;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  // The logits of row lead + warp, loaded before the leader test: a
+  // request's rows are usually contiguous, so a leader's warp i mostly works
+  // on that row, and its loads overlap the test's.
+  float pre[kSharePerLane];
+  {
+    const int t = min(lead + warp, tokens - 1);
+    const float* l = logits + static_cast<size_t>(t) * n_experts;
+#pragma unroll
+    for (int k = 0; k < kSharePerLane; ++k) {
+      const int e = lane + 32 * k;
+      pre[k] = e < n_experts ? __ldcg(l + e) : -INFINITY;
+    }
+  }
+  if (positions && positions[lead] < 0) return;  // block-uniform
+  // Warp 0 reads the rows once: the block leads when no earlier live row
+  // has its request (else s_n = 0 and it returns), and collects the
+  // request's live rows in row order.
+  if (warp == 0) {
+    const int q = requests ? requests[lead] : 0;
+    int n = 0;
+    bool dup = false;
+    for (int base = 0; base < tokens; base += 32) {
+      const int t = base + lane;
+      const bool m = t < tokens && (!positions || positions[t] >= 0) && (requests ? requests[t] : 0) == q;
+      dup |= m && t < lead;
+      const unsigned b = __ballot_sync(0xFFFFFFFFu, m && t >= lead);
+      if (m && t >= lead) s_members[n + __popc(b & ((1u << lane) - 1u))] = t;
+      n += __popc(b);
+    }
+    dup = __any_sync(0xFFFFFFFFu, dup);
+    if (lane == 0) {
+      s_n = dup ? 0 : n;
+      s_uni = 0;
+      s_core = 0;
+      s_nextra = 0;
+    }
+  }
+  for (int e = tid; e < n_experts; e += kShareThreads) {
+    s_score[e] = 0.f;
+    s_flag[e] = 0;
+  }
+  __syncthreads();
+  const int n = s_n;
+  if (n == 0) return;  // not the request's leader
+  if (n * top_k <= budget) return;  // the union fits the budget: nothing moves
+  const int g = max(min(2, keep), min(keep, (2 * budget) / n));
+
+  // 1. Per row: the router's softmax and the first candidates by logit.
+  for (int i = warp; i < n; i += kShareWarps) {
+    const int t = s_members[i];
+    float v[kSharePerLane];
+    if (t == lead + warp) {
+#pragma unroll
+      for (int k = 0; k < kSharePerLane; ++k) v[k] = pre[k];
+    } else {
+      const float* l = logits + static_cast<size_t>(t) * n_experts;
+#pragma unroll
+      for (int k = 0; k < kSharePerLane; ++k) {
+        const int e = lane + 32 * k;
+        v[k] = e < n_experts ? __ldcg(l + e) : -INFINITY;
+      }
+    }
+    // router_select_warp<kRouterSoftmax>'s op order.
+    float m = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < kSharePerLane; ++k)
+      if (lane + 32 * k < n_experts) m = fmaxf(m, v[k]);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < kSharePerLane; ++k)
+      if (lane + 32 * k < n_experts) sum = __fadd_rn(sum, expf(v[k] - m));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    if (probs_out) {
+#pragma unroll
+      for (int k = 0; k < kSharePerLane; ++k) {
+        const int e = lane + 32 * k;
+        if (e < n_experts) probs_out[static_cast<size_t>(t) * n_experts + e] = __fdiv_rn(expf(v[k] - m), sum);
+      }
+    }
+    // Packed keys: the logit's order key (a bf16 value: its top 16 bits
+    // order it exactly) over the inverted id, so a greater key is a greater
+    // logit or an equal one at a lower id — the router's order, and every
+    // key distinct. 0: no expert.
+    unsigned pk[kSharePerLane];
+    unsigned lm = 0;
+#pragma unroll
+    for (int k = 0; k < kSharePerLane; ++k) {
+      const int e = lane + 32 * k;
+      pk[k] = e < n_experts ? ((share_order_key(v[k]) & 0xFFFF0000u) | (0xFFFFu - static_cast<unsigned>(e))) : 0u;
+      lm = max(lm, pk[k]);
+    }
+    // The n_cand-th greatest lane maximum bounds the n_cand-th greatest key
+    // from below (min(32, n_experts) >= n_cand lanes hold a key).
+    int lrank = 0;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) lrank += __shfl_sync(0xFFFFFFFFu, lm, j) > lm;
+    const unsigned at_rank = __ballot_sync(0xFFFFFFFFu, lrank == n_cand - 1);
+    const unsigned bound = __shfl_sync(0xFFFFFFFFu, lm, __ffs(at_rank) - 1);
+    // The keys at or above it into the warp's pool (at most n_cand lanes'),
+    // then each ranked among them: rank c is candidate c.
+    unsigned* pool = s_pool + warp * kSharePool;
+    float* poolv = s_poolv + warp * kSharePool;
+    int mine = 0;
+#pragma unroll
+    for (int k = 0; k < kSharePerLane; ++k) mine += pk[k] != 0u && pk[k] >= bound;
+    int at = mine;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int o = __shfl_up_sync(0xFFFFFFFFu, at, d);
+      if (lane >= d) at += o;
+    }
+    const int pooled = __shfl_sync(0xFFFFFFFFu, at, 31);
+    at -= mine;
+#pragma unroll
+    for (int k = 0; k < kSharePerLane; ++k)
+      if (pk[k] != 0u && pk[k] >= bound) {
+        pool[at] = pk[k];
+        poolv[at] = v[k];
+        ++at;
+      }
+    __syncwarp();
+    for (int x = lane; x < pooled; x += 32) {
+      const unsigned kx = pool[x];
+      int r = 0;
+      for (int y = 0; y < pooled; ++y) r += pool[y] > kx;
+      if (r < n_cand) {
+        s_cand[i * kShareCandidates + r] = static_cast<int>(0xFFFFu - (kx & 0xFFFFu));
+        s_candp[i * kShareCandidates + r] = poolv[x];  // the logit; its probability below
+      }
+    }
+    __syncwarp();
+    // The candidates' probabilities, a lane each (the router's expression).
+    if (lane < n_cand && s_cand[i * kShareCandidates + lane] >= 0)
+      s_candp[i * kShareCandidates + lane] = __fdiv_rn(expf(s_candp[i * kShareCandidates + lane] - m), sum);
+  }
+  __syncthreads();
+
+  // 2. The scores over the rows' original top-k, in row order (warp 0; a
+  //    row's top-k ids are distinct, so its lanes never collide), counting
+  //    the union and the core as their flags first appear.
+  if (warp == 0) {
+    int uni = 0, core = 0;
+    for (int i = 0; i < n; ++i) {
+      if (lane < top_k) {
+        const int e = s_cand[i * kShareCandidates + lane];
+        if (e >= 0) {
+          s_score[e] = __fadd_rn(s_score[e], s_candp[i * kShareCandidates + lane]);
+          const int was = s_flag[e];
+          const int now = was | (lane < g ? 3 : 1);
+          uni += !(was & 1);
+          core += (now & 2) && !(was & 2);
+          s_flag[e] = now;
+        }
+      }
+      __syncwarp();
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      uni += __shfl_xor_sync(0xFFFFFFFFu, uni, off);
+      core += __shfl_xor_sync(0xFFFFFFFFu, core, off);
+    }
+    if (lane == 0) {
+      s_uni = uni;
+      s_core = core;
+    }
+  }
+  __syncthreads();
+  if (s_uni <= budget) return;  // block-uniform
+  const int need = budget - s_core;
+  // 3. The selection: the core, then the need best non-core scores (> 0),
+  //    ties to the lower id. The list's order is irrelevant: a candidate's
+  //    rank compares (score, id) pairs.
+  for (int e = tid; e < n_experts; e += kShareThreads) {
+    if (s_flag[e] & 2) s_flag[e] |= 4;
+    else if (need > 0 && (s_flag[e] & 1) && s_score[e] > 0.f) s_extra[atomicAdd(&s_nextra, 1)] = e;
+  }
+  __syncthreads();
+  const int n_extra = s_nextra;
+  if (n_extra > need) {
+    for (int x = tid; x < n_extra; x += kShareThreads) {
+      const int e = s_extra[x];
+      const float se = s_score[e];
+      int rank = 0;
+#pragma unroll 8
+      for (int y = 0; y < n_extra; ++y) {
+        const int o = s_extra[y];
+        const float so = s_score[o];
+        rank += so > se || (so == se && o < e);
+      }
+      if (rank < need) s_flag[e] |= 4;
+    }
+  } else {
+    for (int x = tid; x < n_extra; x += kShareThreads) s_flag[s_extra[x]] |= 4;
+  }
+  __syncthreads();
+
+  // 4. The rows' kept experts (a lane per candidate); a changed row's route
+  //    rewritten: the kept ids ascending, the weights normalized in that
+  //    order (the router's), the holes after them.
+  const unsigned low_k = (1u << top_k) - 1u;
+  for (int i = warp; i < n; i += kShareWarps) {
+    const int t = s_members[i];
+    const int e = lane < n_cand ? s_cand[i * kShareCandidates + lane] : -1;
+    const bool in_set = e >= 0 && (s_flag[e] & 4);
+    const unsigned in_mask = __ballot_sync(0xFFFFFFFFu, in_set);
+    if ((in_mask & low_k) == low_k) continue;  // its first top_k all kept: untouched
+    const bool kept_me = in_set && __popc(in_mask & ((1u << lane) - 1u)) < top_k;
+    const unsigned kept_mask = __ballot_sync(0xFFFFFFFFu, kept_me);
+    const int kept = __popc(kept_mask);
+    int rank = 0;
+    for (int o = 0; o < n_cand; ++o) {
+      const int eo = __shfl_sync(0xFFFFFFFFu, e, o);
+      rank += ((kept_mask >> o) & 1u) && eo < e;
+    }
+    const float p = kept_me ? s_candp[i * kShareCandidates + lane] : 0.f;
+    float denom = 0.f;
+    for (int r = 0; r < kept; ++r) {
+      const unsigned who = __ballot_sync(0xFFFFFFFFu, kept_me && rank == r);
+      denom = __fadd_rn(denom, __shfl_sync(0xFFFFFFFFu, p, __ffs(who) - 1));
+    }
+    denom = __fadd_rn(denom, 1e-20f);
+    if (kept_me) {
+      float w = norm_topk ? __fdiv_rn(p, denom) * routed_scaling_factor : p * routed_scaling_factor;
+      w = bf16_bits_to_float(float_to_bf16_bits(w));
+      ids[static_cast<size_t>(t) * top_k + rank] = e;
+      weights[static_cast<size_t>(t) * top_k + rank] = w;
+    }
+    if (lane >= kept && lane < top_k) {
+      ids[static_cast<size_t>(t) * top_k + lane] = -1;
+      weights[static_cast<size_t>(t) * top_k + lane] = 0.f;
+    }
+  }
+}
+}  // namespace
+
+void launch_moe_share_routes(const float* logits, int32_t* ids, float* weights, const int64_t* positions,
+                             const int32_t* requests, const MoeConfig& cfg, int budget, int keep, int tokens,
+                             cudaStream_t stream, float* probs_out) {
+  if (tokens <= 0) return;
+  if (!logits || !ids || !weights) throw std::invalid_argument("moe_share_routes: null pointer");
+  if (cfg.router_mode != MoeRouterMode::SoftmaxTopk)
+    throw std::invalid_argument("moe_share_routes: expert sharing needs the softmax router");
+  const int E = cfg.n_experts, K = cfg.top_k;
+  if (E < 1 || E > 32 * kSharePerLane)
+    throw std::invalid_argument("moe_share_routes: n_experts must be in [1, 512], got " + std::to_string(E));
+  if (K < 1 || K > kShareCandidates || K > E)
+    throw std::invalid_argument("moe_share_routes: top_k must be in [1, 20], got " + std::to_string(K));
+  if (budget < K || budget > E)
+    throw std::invalid_argument("moe_share_routes: budget must be in [top_k, n_experts] = [" + std::to_string(K) +
+                                ", " + std::to_string(E) + "], got " + std::to_string(budget));
+  if (keep < 1 || keep > K)
+    throw std::invalid_argument("moe_share_routes: keep must be in [1, top_k], got " + std::to_string(keep));
+  const size_t smem = share_smem_bytes(E, tokens);
+  if (smem + kSharePoolBytes > size_t{48} * 1024 || tokens > 65535)
+    throw std::invalid_argument("moe_share_routes: too many rows (" + std::to_string(tokens) + ")");
+  moe_share_routes_kernel<<<static_cast<unsigned>(tokens), kShareThreads, smem, stream>>>(
+      logits, ids, weights, positions, requests, probs_out, tokens, E, K, budget, keep, cfg.routed_scaling_factor,
+      cfg.norm_topk_prob ? 1 : 0);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

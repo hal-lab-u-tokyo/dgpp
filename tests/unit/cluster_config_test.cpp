@@ -288,6 +288,7 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
               c.engine.prefill_attention == "bf16" && c.engine.decode_attention == "bf16" && c.engine.activations == "bf16" &&
               c.engine.dflash_model.empty() &&
               c.engine.dflash_verify_graph && c.engine.dflash_draft_batch && c.engine.dflash_depth == 0 &&
+              c.engine.expert_share == 0 && c.engine.expert_share_keep == 4 &&
               c.engine.expert_gemm == "wide" && c.engine.expert_gemm_prefetch == 3 &&
               c.engine.expert_tile_list && !c.engine.expert_gemm_pair && c.engine.ngram_prestage,
           "the engine defaults");
@@ -377,6 +378,10 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
   require(df.engine.dflash_model == "z-lab/Qwen3.8-27B-DFlash2" && !df.engine.dflash_verify_graph &&
               !df.engine.dflash_draft_batch && df.engine.dflash_depth == 4,
           "the dflash keys parse");
+  // Expert sharing (lossy, opt-in): the budget and the guarantee's ceiling.
+  const auto xs = dgpp::serve::parse_cluster_config(
+      R"({"model":"m","nodes":["h"],"engine":{"expert_share":16,"expert_share_keep":3}})", "t");
+  require(xs.engine.expert_share == 16 && xs.engine.expert_share_keep == 3, "the expert_share keys parse");
   const auto compact = dgpp::serve::parse_cluster_config(
       R"({"model":"m","nodes":["h"],"engine":{"compact_batches":true}})", "t");
   require(compact.engine.compact_batches, "compact_batches enabled");
@@ -578,6 +583,16 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
        "'engine.mtp_schedule_max_live' must be in [0, 64]"},
       {R"({"model":"m","nodes":["h"],"engine":{"dflash_depth":8}})",
        "'engine.dflash_depth' must be in [0, 7]"},
+      {R"({"model":"m","nodes":["h"],"engine":{"expert_share":-1}})",
+       "'engine.expert_share' must be in [0, 512]"},
+      {R"({"model":"m","nodes":["h"],"engine":{"expert_share":513}})",
+       "'engine.expert_share' must be in [0, 512]"},
+      {R"({"model":"m","nodes":["h"],"engine":{"expert_share":"16"}})",
+       "'engine.expert_share' must be an integer"},
+      {R"({"model":"m","nodes":["h"],"engine":{"expert_share_keep":0}})",
+       "'engine.expert_share_keep' must be in [1, 20]"},
+      {R"({"model":"m","nodes":["h"],"engine":{"expert_share_keep":21}})",
+       "'engine.expert_share_keep' must be in [1, 20]"},
       {R"({"model":"m","nodes":["h"],"engine":{"dflash_verify_graph":"yes"}})",
        "'engine.dflash_verify_graph' must be true or false"},
       {R"({"model":"m","nodes":["h"],"engine":{"mtp_depth":0}})",

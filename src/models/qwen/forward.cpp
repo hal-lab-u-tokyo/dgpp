@@ -177,6 +177,18 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   // The routed chain on this rank's slice of the intermediate dim.
   moe_cfg_ = SharedExpertMoeLayer::routed_config(H, static_cast<int>(loader_.geometry().local_inter),
                                          cfg_.num_experts, cfg_.num_experts_per_tok, cfg_.norm_topk_prob);
+  share_budget_ = expert_share_budget_;  // the model's own copy: its layers are built lazily
+  share_keep_ = expert_share_keep_;
+  if (expert_share_budget_ != 0) {
+    const int K = moe_cfg_.top_k, E = moe_cfg_.n_experts;
+    if (expert_share_budget_ < K || expert_share_budget_ > E)
+      throw std::invalid_argument("engine.expert_share must be 0 (off) or in [top_k, n_experts] = [" +
+                                  std::to_string(K) + ", " + std::to_string(E) + "] for this checkpoint, got " +
+                                  std::to_string(expert_share_budget_));
+    if (expert_share_keep_ < 1 || expert_share_keep_ > K)
+      throw std::invalid_argument("engine.expert_share_keep must be in [1, top_k] = [1, " + std::to_string(K) +
+                                  "] for this checkpoint, got " + std::to_string(expert_share_keep_));
+  }
 
   // Per-slot state from the local geometry (the layer objects agree — they
   // are built from the same numbers).
@@ -942,6 +954,7 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
                                           table_slots);
     moe_->set_mma_from_rows(gw_.mma_from_rows);
     moe_->set_prefill_dense_tile(prefill_dense_tile_enabled_);
+    moe_->routed().set_expert_share(share_budget_, share_keep_);
   } else {
     moe_->rebind(moe_view(r.moe));
   }
@@ -1423,7 +1436,10 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
     pend = {};
     uint16_t* ffn_out = stage(y_, H);
     if (run.decode) {
-      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1, nullptr, d_pos);
+      // The target's decode / verify rows take expert sharing when it is
+      // set (the request of each row from d_req); the MTP draft layer's
+      // call (mtp_run_rows) passes none and keeps the router's routes.
+      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1, nullptr, d_pos, d_req);
     } else if (moe_prefill_host_path_) {
       moe_->enqueue(x_, ffn_out, T, stream_);  // the host-orchestrated reference chain
       if (traces) {
@@ -1448,7 +1464,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         if (decode)
           moe_->enqueue_decode(x_ + static_cast<size_t>(row0) * H,
                                 ffn_out + static_cast<size_t>(row0) * H, count, stream_, -1,
-                                traces ? &group_trace : nullptr, d_pos + row0);
+                                traces ? &group_trace : nullptr, d_pos + row0, d_req + row0);
         else
           moe_->enqueue_prefill(x_ + static_cast<size_t>(row0) * H,
                                  ffn_out + static_cast<size_t>(row0) * H, count, stream_,
@@ -1979,7 +1995,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
   attn_gr_->combine(mtp_r_, attn_out, T, stream_);
   mlp_gr_->mix(mtp_r_, x_, T, stream_);
   uint16_t* ffn_out = stage(y_, H);
-  if (decode_row)
+  if (decode_row)  // no request rows: the draft layer never takes expert sharing
     moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1, nullptr, d_pos);
   else if (moe_prefill_host_path_)
     moe_->enqueue(x_, ffn_out, T, stream_);

@@ -816,6 +816,10 @@ set_tests_properties(qwen_fp4local_decode_tile qwen_fp4local_decode_rows_invaria
 # lowering): a 1..15-row verify bitwise the sixteen-row verify's rows.
 add_test(NAME qwen_decode_rows_invariance COMMAND qwen_decode_test --fixture ${QWEN_FORWARD_FIXTURE} --rows-invariance)
 set_tests_properties(qwen_decode_rows_invariance PROPERTIES DEPENDS qwen_forward_fixture)
+add_test(NAME qwen_decode_expert_share COMMAND qwen_decode_test --fixture ${QWEN_FORWARD_FIXTURE} --expert-share)
+set_tests_properties(qwen_decode_expert_share PROPERTIES DEPENDS qwen_forward_fixture)
+add_test(NAME qwen_fp4local_decode_expert_share COMMAND qwen_decode_test --fixture ${QWEN_FP4LOCAL_FIXTURE} --expert-share)
+set_tests_properties(qwen_fp4local_decode_expert_share PROPERTIES DEPENDS qwen_fp4local_fixture RUN_SERIAL TRUE)
 add_test(NAME qwen_decode_fp8_head
   COMMAND ${CMAKE_COMMAND} -E env DGPP_DENSE_GEMV_ROWS=4
           $<TARGET_FILE:qwen_decode_test> --fixture ${QWEN_FORWARD_FIXTURE} --fp8-head)
@@ -1167,6 +1171,7 @@ add_executable(unit_tests
   tests/unit/nvfp4_quant_test.cpp
   tests/unit/verify_schedule_test.cpp
   tests/unit/lookup_draft_test.cpp
+  tests/unit/expert_share_test.cpp
   src/core/trace.cpp)
 target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters

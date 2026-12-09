@@ -163,7 +163,12 @@ __global__ void shared_down_accum_round_kernel(const uint16_t* __restrict__ act,
       const int c = i % gemv::kWarps, j = (i / gemv::kWarps) % K, r = i / (gemv::kWarps * K);
       const int t = src.row0 + r;
       const int h = h0 + c;
-      s_contrib[r][j][c] = h < H && (!src.positions || src.positions[t] >= 0) ? src.contrib[(static_cast<size_t>(t) * (K + 1) + j) * H + h] : 0.f;
+      // A zero-weight slot stages 0 (moe_slot_accum_kernel's skip): a route
+      // hole's slot never ran, and fma(0, 0, a) == a.
+      s_contrib[r][j][c] = h < H && (!src.positions || src.positions[t] >= 0) &&
+                                   src.weights[static_cast<size_t>(t) * K + j] != 0.f
+                               ? src.contrib[(static_cast<size_t>(t) * (K + 1) + j) * H + h]
+                               : 0.f;
     }
     for (int i = threadIdx.x; i < kRows * K; i += blockDim.x) {
       const int j = i % K, r = i / K;

@@ -168,6 +168,17 @@ class QwenModel : public SessionModel<QwenModel> {
     dflash_draft_batch_ = draft_batch;
     dflash_depth_ = depth;
   }
+  // engine.expert_share / engine.expert_share_keep (lossy, opt-in; default
+  // 0 = off): the target's decode and verify passes re-route each
+  // request's rows onto a budget of distinct experts (models/
+  // expert_share.hpp). Prefill and the MTP draft layer keep the router's
+  // routes. Set before the model is built; the constructor checks the
+  // ranges against the checkpoint's top_k and expert count.
+  static void set_expert_share(int budget, int keep) {
+    expert_share_budget_ = budget;
+    expert_share_keep_ = keep;
+  }
+  static int expert_share_budget() { return expert_share_budget_; }
   static bool dflash_verify_graph() { return dflash_verify_graph_; }
   static bool dflash_draft_batch() { return dflash_draft_batch_; }
   static int dflash_depth() { return dflash_depth_; }
@@ -557,6 +568,9 @@ class QwenModel : public SessionModel<QwenModel> {
   inline static bool dflash_verify_graph_ = true;
   inline static bool dflash_draft_batch_ = true;
   inline static int dflash_depth_ = 0;
+  inline static int expert_share_budget_ = 0;
+  inline static int expert_share_keep_ = 4;
+  int share_budget_ = 0, share_keep_ = 4;  // the settings at construction
 };
 
 }  // namespace dgpp

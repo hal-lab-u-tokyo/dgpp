@@ -17,6 +17,23 @@ Qwen and Flint loaders. The MiniMax and Ergo forward fixtures exercise their
 grouped activation and normalized-route paths. `shared_prefill_test` checks
 the live decoder's logits with a closed neighbor in a mixed reader batch.
 
+Expert sharing (`engine.expert_share`, lossy and off by default) has a host
+oracle in `models/expert_share.hpp`. `unit_tests` checks its selection rule
+(`expert_share_*`: the per-row guarantee, an expert union within the budget,
+a core past it, score ties, padding rows and independent requests).
+`qwen_moe_test` compares the device step bitwise with the oracle at the
+real router geometry for one to sixteen rows and four padded requests. The
+oracle uses the device's softmax rows, and the test rebuilds the router's
+weights from them bit for bit. It also checks no-op budgets, the holes'
+layout, a graph replay and the step's time. The decode-layer case runs over
+a NaN-poisoned slot scratch: rows whose route stayed must equal the plain
+decode bitwise, while route holes must not reach the output. The
+`qwen_decode_expert_share` and `qwen_fp4local_decode_expert_share` fixture
+runs then check the whole model with sharing on. A one-row verify keeps its
+logits, an eight-row verify changes, and each request's rows in a batched
+verify equal its solo verify. A captured batch must also keep the plain
+model's eager/graph relation.
+
 The slot kernels skip negative order entries before reading expert weights.
 Grouped kernels receive live segments and unique unused scratch rows for
 closed slots. Dense shared-expert products keep the launch shape and use

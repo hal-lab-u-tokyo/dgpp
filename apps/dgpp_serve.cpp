@@ -2164,6 +2164,9 @@ int main(int argc, char** argv) {
       "    [--l2-prefetch-layer-rate off|light|full] [--no-l2-prefetch-merge]  the L2 weight prefetcher (engine.l2_prefetch*)\n"
       "    [--no-dflash-draft-batch]  one block forward per slot (engine.dflash_draft_batch)\n"
       "    [--dflash-depth N]  verify only the first N drafts per step, 0 = the block (engine.dflash_depth)\n"
+      "    [--expert-share N] [--expert-share-keep N (4)]  LOSSY, qwen4_exp only: each request's\n"
+      "      decode/verify rows routed onto about N distinct experts per MoE layer, each row keeping up\n"
+      "      to its first N-keep choices (engine.expert_share, 0 = off; N in [top_k, n_experts])\n"
       "    [--mtp-schedule]  the confidence-scheduled verify depth (DeepSeek-V4.1's\n"
       "      DSpark): a step verifies only the drafts whose prefix survival beats\n"
       "      the value of a verify row; exact\n"
@@ -2239,6 +2242,7 @@ int main(int argc, char** argv) {
               l2_prefetch_layer_rate = "light";
   int l2_prefetch_window_mib = 12, l2_prefetch_boundary_window_mib = 20;
   int dflash_depth = 0;
+  int expert_share = 0, expert_share_keep = 4;  // engine.expert_share*: lossy, opt-in
   std::string dflash_weights = "checkpoint";  // engine.dflash_weights: checkpoint | fp8
   uint16_t port = 8080, fabric_port = 29970, journal_port = 29971;
   // A peer's metrics listener (rank_metrics.hpp): 0 = off; the address
@@ -2495,6 +2499,8 @@ int main(int argc, char** argv) {
     l2_prefetch_merge = e.l2_prefetch_merge;
     dflash_draft_batch = e.dflash_draft_batch;
     dflash_depth = e.dflash_depth;
+    expert_share = e.expert_share;
+    expert_share_keep = e.expert_share_keep;
     dflash_weights = e.dflash_weights;
     mtp_depth = e.mtp_depth;
     mtp_depth_explicit = e.mtp_depth_set;
@@ -2675,6 +2681,8 @@ int main(int argc, char** argv) {
     else if (a == "--no-l2-prefetch-merge") l2_prefetch_merge = false;
     else if (a == "--no-dflash-draft-batch") dflash_draft_batch = false;
     else if (a == "--dflash-depth") dflash_depth = std::stoi(next());
+    else if (a == "--expert-share") expert_share = std::stoi(next());
+    else if (a == "--expert-share-keep") expert_share_keep = std::stoi(next());
     else if (a == "--dflash-weights") dflash_weights = next();
     else if (a == "--no-mtp") {  // the plain T=1 world from an MTP template (the A/B knob)
       mtp = false;
@@ -3012,7 +3020,11 @@ int main(int argc, char** argv) {
            // Prefill rows computed under the checkpoint's activation recipe
            // are not the BF16 chain's rows: the recipe is part of the
            // world's identity (and of what a cache binding names).
-           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations);
+           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations) +
+           // Expert sharing changes what the MoE layers compute (lossy):
+           // part of the identity, absent while off so older digests hold.
+           (expert_share == 0 ? std::string()
+                              : std::format(" xshare={} xkeep={}", expert_share, expert_share_keep));
   };
   // Dory1.0-4B is a one-rank family (the reference refuses
   // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
@@ -3093,6 +3105,8 @@ int main(int argc, char** argv) {
         ws.l2_prefetch_merge = l2_prefetch_merge;
         ws.dflash_draft_batch = dflash_draft_batch;
         ws.dflash_depth = dflash_depth;
+        ws.expert_share = expert_share;
+        ws.expert_share_keep = expert_share_keep;
         ws.dflash_weights = dflash_weights;
         ws.expert_gemm = expert_gemm;
         ws.expert_gemm_prefetch = expert_gemm_prefetch;
@@ -3231,6 +3245,8 @@ int main(int argc, char** argv) {
         l2_prefetch_merge = ws.l2_prefetch_merge;
         dflash_draft_batch = ws.dflash_draft_batch;
         dflash_depth = ws.dflash_depth;
+        expert_share = ws.expert_share;
+        expert_share_keep = ws.expert_share_keep;
         dflash_weights = ws.dflash_weights;
         expert_gemm = ws.expert_gemm;
         expert_gemm_prefetch = ws.expert_gemm_prefetch;
@@ -3537,6 +3553,17 @@ int main(int argc, char** argv) {
   }
   dgpp::Qwen35Model::set_dflash_options(dflash_verify_graph, dflash_draft_batch, dflash_depth);
   dgpp::QwenModel::set_dflash_options(dflash_verify_graph, dflash_draft_batch, dflash_depth);
+  if (expert_share < 0 || expert_share > 512) {
+    DGPP_LOG_ERROR("engine.expert_share (--expert-share) must be 0 (off) or in [top_k, n_experts], got {}",
+                   expert_share);
+    return 2;
+  }
+  if (expert_share_keep < 1 || expert_share_keep > 20) {
+    DGPP_LOG_ERROR("engine.expert_share_keep (--expert-share-keep) must be in [1, top_k], got {}", expert_share_keep);
+    return 2;
+  }
+  // The model checks the budget against its checkpoint's top_k and expert count.
+  dgpp::QwenModel::set_expert_share(expert_share, expert_share_keep);
   if (prefill_fp8_per_tensor)
     DGPP_LOG_INFO("serve: engine.prefill_fp8_per_tensor on — prefill GEMMs on per-tensor e4m3 (not transcript-preserving)");
   dgpp::QwenLayerStream::set_ngram_prestage(ngram_prestage);
@@ -3963,6 +3990,16 @@ int main(int argc, char** argv) {
                      prefill_attention, family->name());
       return 2;
     }
+    if (expert_share != 0 && std::string(family->name()) != "qwen4_exp") {
+      DGPP_LOG_ERROR("serve: engine.expert_share {} is the Qwen3.8-Flash-Next (qwen4_exp) decode lever; the {} family "
+                     "has no expert-sharing path (set it to 0)",
+                     expert_share, family->name());
+      return 2;
+    }
+    if (expert_share != 0)
+      DGPP_LOG_INFO("serve: engine.expert_share {} (keep {}) — LOSSY: each request's decode/verify rows share a budget "
+                    "of distinct experts per MoE layer; transcripts differ from the exact model",
+                    expert_share, expert_share_keep);
     if (decode_attention != "bf16" && std::string(family->name()) != "qwen4_exp") {
       DGPP_LOG_ERROR("serve: engine.decode_attention {} requires Qwen3.8-Flash-Next; got {}",
                     decode_attention, family->name());

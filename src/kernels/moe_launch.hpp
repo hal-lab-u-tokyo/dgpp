@@ -38,6 +38,24 @@ void launch_moe_hash_routes(const int64_t* tokens, const int32_t* tid2eid,
                             const MoeConfig& cfg, int vocab, int n_tokens,
                             cudaStream_t stream);
 
+// Expert sharing (models/expert_share.hpp: the rule and its host oracle):
+// after the softmax router has left the bf16 logits in `logits` ([tokens,
+// n_experts], the router's biased row; bf16 values, which the selection's
+// packed keys order exactly) and its routes in ids / weights,
+// each request's rows are re-routed onto `budget` distinct experts. Rows are
+// grouped by `requests` (int32 [tokens] request ids; null = one request);
+// rows whose position is negative (padding) are skipped and left as they
+// are. A changed row's unfilled slots get id -1 and weight 0:
+// launch_moe_slot_order skips id -1 like a padding slot, and the slot
+// accumulations skip zero weights. One block per row, the request's first live row doing the
+// work; no host reads, graph-capturable. `probs_out` (nullable, tests):
+// every live row's softmax row [tokens, n_experts] of requests that can
+// change (n * top_k > budget). Needs n_experts <= 512, top_k <= 20 and the
+// softmax router.
+void launch_moe_share_routes(const float* logits, int32_t* ids, float* weights, const int64_t* positions,
+                             const int32_t* requests, const MoeConfig& cfg, int budget, int keep, int tokens,
+                             cudaStream_t stream, float* probs_out = nullptr);
+
 // swiglu with asymmetric clamps: gate clamp_max only, up clamp both; two
 // bf16 rounding points (silu result, then the product). n = rows*inter.
 void launch_moe_swiglu_clamp(const uint16_t* gate, const uint16_t* up,

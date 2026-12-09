@@ -161,6 +161,8 @@ struct WorldSettings {
   int l2_prefetch_window_mib = 12, l2_prefetch_boundary_window_mib = 20;
   bool dflash_draft_batch = true;
   int dflash_depth = 0;
+  int expert_share = 0;       // engine.expert_share (0 = off; lossy, opt-in)
+  int expert_share_keep = 4;  // engine.expert_share_keep
   std::string dflash_weights = "checkpoint";  // engine.dflash_weights: every rank serves the drafter the same way
   std::string expert_gemm = "wide";          // the packed expert GEMM's form (2026-09-30); absent legacy field = wide
   int expert_gemm_prefetch = 3;

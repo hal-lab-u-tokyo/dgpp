@@ -394,6 +394,8 @@ void test_settings_handshake() {
   sent.bulk_inflight = -1;
   sent.rendezvous_timeout_ms = 120000;
   sent.stats_interval_s = 10.0;
+  sent.expert_share = 16;
+  sent.expert_share_keep = 3;
   {
     dgpp::serve::JournalWriter writer(0);
     std::atomic<bool> stop{false};
@@ -409,6 +411,7 @@ void test_settings_handshake() {
     peer.join();
     require(ok && got == sent, "the peer's first read is rank 0's settings, whole");
     require(got.fp8_head == "mma", "rank 0 overrides the peer default head mode");
+    require(got.expert_share == 16 && got.expert_share_keep == 3, "expert sharing travels with the settings");
     require(got.draft_head == "screen" && got.draft_head_blocks == 48, "the draft head's read travels with the settings");
     require(got.mtp_draft == "greedy", "the sampled requests' draft rule travels with the settings");
     require(got.mtp_schedule_max_live == 1, "the schedule's live-request limit must cross the wire");

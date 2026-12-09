@@ -165,7 +165,8 @@ void SharedExpertMoeLayer::enqueue(const uint16_t* hidden, uint16_t* out, int to
 }
 
 void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
-                                  cudaStream_t stream, int table_slot, MoeTraceStaging* trace, const int64_t* positions) {
+                                  cudaStream_t stream, int table_slot, MoeTraceStaging* trace, const int64_t* positions,
+                                  const int32_t* share_requests) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_)
     throw std::invalid_argument("SharedExpertMoeLayer: tokens exceed max_tokens");
@@ -192,7 +193,8 @@ void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
   // chain, one launch fewer per layer, 2026-09-29); the wide path and the
   // side-stream path take the accumulate kernel's output.
   const bool fold = tokens <= 8 && shared_side_ == nullptr;
-  routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold, positions);
+  routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold, positions,
+                             share_requests);
   // Preserve the small-row fused tail, including C1 MTP. Wider batches
   // use the dense interface (Lt for BF16, streaming MMA for FP8) so the
   // shared weights are not re-read by another four-row GEMV per chunk.
