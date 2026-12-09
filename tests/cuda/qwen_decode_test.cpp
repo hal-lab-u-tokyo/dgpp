@@ -1906,12 +1906,97 @@ int run_rows_invariance(const std::string& dir) {
   return 0;
 }
 
+// Expert sharing end to end (engine.expert_share, lossy): the fixture's
+// eight experts at top-2 under a budget of three with a guarantee of one.
+// A one-row step is the plain model's bitwise (one row never re-routes); an
+// eight-row verify moves; a request's rows in a batched verify are its solo
+// verify's bitwise (each request has its own budget); and a captured batch
+// keeps the eager/graph relation the plain model has.
+int run_expert_share(const std::string& dir) {
+  const QwenTextConfig cfg = QwenTextConfig::from_json_file((fs::path(dir) / "config.json").string());
+  dgpp::QwenLayerStream::set_dense_weights_fp8(true);
+  constexpr int kRows = 16, kSlots = 4;
+  const std::vector<int64_t> prompt = smoke_tokens(cfg, 23, 0x9E3779B97F4A7C15ull);
+  const std::vector<int64_t> block = smoke_tokens(cfg, 8, 0xD1B54A32D192ED03ull);
+  struct Run {
+    std::vector<float> one, eight, four;
+    std::vector<std::vector<float>> batched;  // 2 x 4 rows, per slot
+    std::vector<float> graph, eager2;         // 2 requests x 2 rows: captured vs eager batched
+  };
+  const auto run = [&](int budget, int keep) {
+    QwenModel::set_expert_share(budget, keep);
+    QwenModel m(cfg, dir, /*max_tokens=*/64, /*max_cache_tokens=*/512, QwenResidency::Resident, nullptr, 0, 1,
+                /*max_requests=*/kSlots, /*mtp=*/false, /*decode_rows=*/kRows, /*fp8_head_mma=*/true);
+    QwenModel::set_expert_share(0, 4);
+    m.session_graph_prepare();
+    const auto reset = [&](int slots) {
+      for (int q = 0; q < slots; ++q) { m.session_close(q); (void)m.session_prefill(q, prompt); }
+    };
+    const auto solo = [&](int T) {
+      reset(1);
+      return m.session_verify(0, std::vector<int64_t>(block.begin(), block.begin() + T)).logits;
+    };
+    Run r;
+    r.one = solo(1);
+    r.eight = solo(8);
+    require(solo(8) == r.eight, "expert share: the eight-row verify is not deterministic");
+    r.four = solo(4);
+    reset(2);
+    const auto outs = m.session_verify_batch({0, 1}, {std::vector<int64_t>(block.begin(), block.begin() + 4),
+                                                      std::vector<int64_t>(block.begin(), block.begin() + 4)});
+    for (const auto& o : outs) r.batched.push_back(o.logits);
+    // Two requests x two rows: eager batched, then the captured batch.
+    reset(2);
+    const auto eager = m.session_verify_batch({0, 1}, {std::vector<int64_t>(block.begin(), block.begin() + 2),
+                                                       std::vector<int64_t>(block.begin(), block.begin() + 2)});
+    for (const auto& o : eager) r.eager2.insert(r.eager2.end(), o.logits.begin(), o.logits.end());
+    reset(2);
+    for (int q = 0; q < 2; ++q) {
+      m.session_reserve_blocks(q, 64);
+      m.session_graph_seed_feed(q, std::vector<int64_t>(block.begin(), block.begin() + 2));
+    }
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    DGPP_CUDA_OK(cudaStreamBeginCapture(m.stream(), cudaStreamCaptureModeGlobal));
+    m.session_graph_capture_batch(2, 2);
+    DGPP_CUDA_OK(cudaStreamEndCapture(m.stream(), &graph));
+    DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    DGPP_CUDA_OK(cudaGraphLaunch(exec, m.stream()));
+    DGPP_CUDA_OK(cudaStreamSynchronize(m.stream()));
+    r.graph.resize(static_cast<size_t>(4) * m.lm_vocab_count());
+    DGPP_CUDA_OK(cudaMemcpy(r.graph.data(), m.device_logits(), r.graph.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+    DGPP_CUDA_OK(cudaGraphDestroy(graph));
+    return r;
+  };
+  const Run plain = run(0, 4);
+  const Run shared = run(3, 1);
+  const auto finite = [](const std::vector<float>& v) {
+    return std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); });
+  };
+  require(finite(shared.eight) && finite(shared.four) && finite(shared.graph), "expert share: non-finite logits");
+  require(shared.one == plain.one, "expert share: a one-row verify moved");
+  require(shared.eight != plain.eight, "expert share: a budget of three moved nothing in an eight-row verify");
+  require(shared.batched.size() == 2 && shared.batched[0] == shared.four && shared.batched[1] == shared.four,
+          "expert share: a request's batched rows are not its solo verify's (requests coupled)");
+  require(plain.batched[0] == plain.four, "plain: the batched rows are not the solo verify's");
+  const bool plain_graph_bitwise = plain.graph == plain.eager2;
+  if (plain_graph_bitwise)
+    require(shared.graph == shared.eager2, "expert share: the captured batch differs from the eager batch");
+  else
+    require(shared.graph.size() == shared.eager2.size(), "expert share: the captured batch's shape");
+  std::printf("[ .. ] expert share: eight-row verify moved; batched == solo; graph %s the eager batch\n",
+              plain_graph_bitwise ? "bitwise" : "(plain not bitwise either)");
+  std::printf("[ OK ] qwen_decode_expert_share\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (const char* tile = std::getenv("DGPP_TEST_QWEN_PREFILL_TILE"); tile && tile[0] == '1')
     dgpp::QwenModel::set_default_prefill_dense_tile(true);
 
   std::string fixture, checkpoint, ids_text;
-  bool fp8_head = false, prefill_head = false, dense_fp8 = false, rows_invariance = false;
+  bool fp8_head = false, prefill_head = false, dense_fp8 = false, rows_invariance = false, expert_share = false;
   int steps = 4;
   int layers_extra = -1;
   for (int i = 1; i < argc; ++i) {
@@ -1925,6 +2010,8 @@ int main(int argc, char** argv) {
       prefill_head = true;
     else if (a == "--rows-invariance")
       rows_invariance = true;
+    else if (a == "--expert-share")
+      expert_share = true;
     else if (a == "--dense-fp8")  // the whole run under engine.dense_weights = fp8
       dense_fp8 = true;
     else if (a == "--checkpoint-dir" && i + 1 < argc) checkpoint = argv[++i];
@@ -1935,6 +2022,7 @@ int main(int argc, char** argv) {
   try {
     if (dense_fp8) dgpp::QwenLayerStream::set_dense_weights_fp8(true);
     if (!fixture.empty() && rows_invariance) return run_rows_invariance(fixture);
+    if (!fixture.empty() && expert_share) return run_expert_share(fixture);
     if (!fixture.empty()) return prefill_head ? run_prefill_head(fixture) : run_fixture(fixture, fp8_head);
     if (!checkpoint.empty()) {
       std::vector<int64_t> ids;

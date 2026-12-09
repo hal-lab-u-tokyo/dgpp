@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,6 +32,7 @@
 #include "kernels/scale_gemm.hpp"
 #include "loaders/fp8_quant.hpp"
 #include "models/moe.hpp"
+#include "models/expert_share.hpp"
 #include "models/glm/moe_reference.hpp"
 #include "models/shared_expert_moe.hpp"
 #include "models/qwen/moe_reference.hpp"
@@ -213,9 +216,9 @@ struct SmallCase {
   // `scale_block` (128 = the checkpoint's; 64 / 32 = the TP=2 / TP=4
   // re-blocked slices of plan D2).
   static SmallCase make(int tokens, uint64_t seed, int hidden = 256, int inter = 128,
-                        int scale_block = 128) {
+                        int scale_block = 128, int experts = 16) {
     SmallCase c;
-    c.cfg = SharedExpertMoeLayer::routed_config(hidden, inter, 16, 4, true);
+    c.cfg = SharedExpertMoeLayer::routed_config(hidden, inter, experts, 4, true);
     c.tokens = tokens;
     QwenMoeHostWeights& w = c.hw;
     w.hidden = c.cfg.hidden;
@@ -738,3 +741,397 @@ DGPP_TEST(qwen_moe_prefill_chain_matches_the_oracle_on_the_tp4_grid) {
 }
 
 int main() { return dgpp::test::run_all(); }
+
+// ---- expert sharing (models/expert_share.hpp) -------------------------------
+//
+// The device step against the host oracle, bitwise: the router's routes and
+// logit rows at the real geometry, the oracle fed the device's softmax rows
+// (std::exp is not CUDA's expf); the softmax itself pinned by rebuilding the
+// router's weights from it bit for bit. Then the no-op budgets, the holes'
+// layout, a graph replay, the kernel's time, and the decode layer
+// with sharing on (rows whose route stayed are bitwise the plain decode's,
+// holes leak nothing even over a poisoned scratch).
+
+namespace {
+
+struct SharePass {
+  int T = 0;
+  std::vector<int64_t> pos;
+  std::vector<int32_t> req;
+};
+
+// Verify-like rows: each request's rows are its base row plus noise, so the
+// rows agree on some experts and differ on others.
+std::vector<uint16_t> share_hidden(const SharePass& p, int H, uint64_t seed) {
+  std::vector<uint16_t> x(static_cast<size_t>(p.T) * H);
+  for (int t = 0; t < p.T; ++t)
+    for (int h = 0; h < H; ++h) {
+      const float base = normal_f(seed + 17 + static_cast<uint64_t>(p.req[static_cast<size_t>(t)] & 0xFF),
+                                  static_cast<uint64_t>(h));
+      const float noise = normal_f(seed, static_cast<uint64_t>(t) * H + h);
+      x[static_cast<size_t>(t) * H + h] = dgpp::float_to_bf16_bits(base + 0.6f * noise);
+    }
+  return x;
+}
+
+struct ShareRouted {
+  DevBuf ids, w, scores, biased, pos, req;
+  std::vector<int32_t> h_ids;
+  std::vector<float> h_w, h_biased;
+};
+
+ShareRouted share_route(const MoeConfig& cfg, const SharePass& p, uint64_t seed, const uint16_t* d_gate) {
+  const int E = cfg.n_experts, K = cfg.top_k, H = cfg.hidden, T = p.T;
+  const std::vector<uint16_t> x = share_hidden(p, H, seed);
+  DevBuf dx(x.size() * 2);
+  dx.upload(x.data(), x.size() * 2);
+  ShareRouted r;
+  r.ids = DevBuf(static_cast<size_t>(T) * K * 4);
+  r.w = DevBuf(static_cast<size_t>(T) * K * 4);
+  r.scores = DevBuf(static_cast<size_t>(T) * E * 4);
+  r.biased = DevBuf(static_cast<size_t>(T) * E * 4);
+  r.pos = DevBuf(static_cast<size_t>(T) * 8);
+  r.req = DevBuf(static_cast<size_t>(T) * 4);
+  r.pos.upload(p.pos.data(), p.pos.size() * 8);
+  r.req.upload(p.req.data(), p.req.size() * 4);
+  cudaStream_t st = test_stream();
+  dgpp::launch_moe_router(dx.as<uint16_t>(), d_gate, nullptr, r.ids.as<int32_t>(), r.w.as<float>(),
+                          r.scores.as<float>(), r.biased.as<float>(), cfg, T, st);
+  DGPP_CUDA_OK(cudaStreamSynchronize(st));
+  r.h_ids.resize(static_cast<size_t>(T) * K);
+  r.h_w.resize(static_cast<size_t>(T) * K);
+  r.h_biased.resize(static_cast<size_t>(T) * E);
+  r.ids.download(r.h_ids.data(), r.h_ids.size() * 4);
+  r.w.download(r.h_w.data(), r.h_w.size() * 4);
+  r.biased.download(r.h_biased.data(), r.h_biased.size() * 4);
+  return r;
+}
+
+struct ShareResult {
+  std::vector<int32_t> ids;
+  std::vector<float> w, probs;
+};
+
+// The step on fresh copies of the router's routes. probs: NaN where the
+// kernel wrote none.
+ShareResult share_run(const MoeConfig& cfg, const SharePass& p, const ShareRouted& r, int budget, int keep,
+                      bool with_requests = true) {
+  const int E = cfg.n_experts, T = p.T;
+  DevBuf ids(r.h_ids.size() * 4), w(r.h_w.size() * 4), probs(static_cast<size_t>(T) * E * 4);
+  ids.upload(r.h_ids.data(), r.h_ids.size() * 4);
+  w.upload(r.h_w.data(), r.h_w.size() * 4);
+  DGPP_CUDA_OK(cudaMemset(probs.p, 0xFF, probs.bytes));
+  cudaStream_t st = test_stream();
+  dgpp::launch_moe_share_routes(r.biased.as<float>(), ids.as<int32_t>(), w.as<float>(), r.pos.as<int64_t>(),
+                                with_requests ? r.req.as<int32_t>() : nullptr, cfg, budget, keep, T, st,
+                                probs.as<float>());
+  DGPP_CUDA_OK(cudaStreamSynchronize(st));
+  ShareResult s;
+  s.ids.resize(r.h_ids.size());
+  s.w.resize(r.h_w.size());
+  s.probs.resize(static_cast<size_t>(T) * E);
+  ids.download(s.ids.data(), s.ids.size() * 4);
+  w.download(s.w.data(), s.w.size() * 4);
+  probs.download(s.probs.data(), s.probs.size() * 4);
+  return s;
+}
+
+SharePass share_pass(int requests, int rows, const std::vector<int>& padded = {}) {
+  SharePass p;
+  p.T = requests * rows;
+  for (int q = 0; q < requests; ++q)
+    for (int r = 0; r < rows; ++r) {
+      p.pos.push_back(100 + r);
+      p.req.push_back(3 + 2 * q);
+    }
+  for (int t : padded) {
+    p.pos[static_cast<size_t>(t)] = -1;
+    p.req[static_cast<size_t>(t)] = 12345 + t;  // a padding row's request id is garbage
+  }
+  return p;
+}
+
+}  // namespace
+
+DGPP_TEST(qwen_moe_share_routes_match_the_oracle_bitwise) {
+  MoeConfig cfg = SharedExpertMoeLayer::routed_config(2560, 640, 512, 10, true);
+  const int E = cfg.n_experts, K = cfg.top_k, H = cfg.hidden;
+  const std::vector<uint16_t> gate = random_bf16_normal(902, static_cast<int64_t>(E) * H, 0.04f);
+  DevBuf dg(gate.size() * 2);
+  dg.upload(gate.data(), gate.size() * 2);
+  struct Case {
+    const char* name;
+    SharePass pass;
+  };
+  std::vector<Case> cases;
+  for (const int T : {1, 2, 5, 8, 16}) cases.push_back({"one request", share_pass(1, T)});
+  cases.push_back({"4 requests x 8 rows, padded", share_pass(4, 8, {5, 6, 7, 13, 24, 25, 26, 27, 28, 29, 30, 31})});
+  long changed_rows = 0, hole_slots = 0;
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const SharePass& p = cases[ci].pass;
+    const ShareRouted r = share_route(cfg, p, 4000 + ci, dg.as<uint16_t>());
+    for (const auto& bk : std::vector<std::pair<int, int>>{{16, 4}, {10, 1}, {24, 10}, {40, 4}}) {
+      const ShareResult s = share_run(cfg, p, r, bk.first, bk.second);
+      const std::string label = std::string(cases[ci].name) + " T=" + std::to_string(p.T) + " budget " +
+                                std::to_string(bk.first) + " keep " + std::to_string(bk.second);
+      // The softmax rows are the router's: its weights rebuilt from them, bit for bit.
+      for (int t = 0; t < p.T; ++t) {
+        const float* pr = s.probs.data() + static_cast<size_t>(t) * E;
+        if (std::isnan(pr[0])) continue;  // the kernel wrote none for this row
+        float d = 0.f;
+        for (int j = 0; j < K; ++j) d = d + pr[r.h_ids[static_cast<size_t>(t) * K + j]];
+        d = d + 1e-20f;
+        for (int j = 0; j < K; ++j) {
+          const float want = r.h_w[static_cast<size_t>(t) * K + j];
+          const float got =
+              dgpp::bf16_bits_to_float(dgpp::float_to_bf16_bits(pr[r.h_ids[static_cast<size_t>(t) * K + j]] / d));
+          require(std::memcmp(&want, &got, 4) == 0, label + ": the share step's softmax is not the router's");
+        }
+      }
+      // The oracle on the device's probabilities (rows without one are left
+      // alone by both: n * K <= budget).
+      std::vector<float> probs = s.probs;
+      for (float& v : probs)
+        if (std::isnan(v)) v = 0.f;
+      std::vector<int32_t> ids = r.h_ids;
+      std::vector<float> w = r.h_w;
+      const int changed = dgpp::expert_share_reference(r.h_biased.data(), probs.data(), p.T, E, K, bk.first,
+                                                       bk.second, p.pos.data(), p.req.data(), cfg.norm_topk_prob,
+                                                       cfg.routed_scaling_factor, ids.data(), w.data());
+      require(s.ids == ids, label + ": ids differ from the oracle");
+      require(std::memcmp(s.w.data(), w.data(), w.size() * 4) == 0, label + ": weights differ from the oracle");
+      changed_rows += changed;
+      // Holes: id -1, weight 0, after the kept ids (ascending).
+      for (int t = 0; t < p.T; ++t)
+        for (int j = 0; j < K; ++j) {
+          const int32_t id = s.ids[static_cast<size_t>(t) * K + j];
+          if (id < 0) {
+            ++hole_slots;
+            require(s.w[static_cast<size_t>(t) * K + j] == 0.f, label + ": a hole with a weight");
+            require(j + 1 == K || s.ids[static_cast<size_t>(t) * K + j + 1] < 0, label + ": a hole before a kept id");
+          } else if (j > 0) {
+            require(id > s.ids[static_cast<size_t>(t) * K + j - 1], label + ": kept ids not ascending");
+          }
+        }
+      // The budget holds per request (or the core alone exceeds it).
+      std::map<int32_t, std::set<int32_t>> used;
+      for (int t = 0; t < p.T; ++t)
+        if (p.pos[static_cast<size_t>(t)] >= 0)
+          for (int j = 0; j < K; ++j)
+            if (s.ids[static_cast<size_t>(t) * K + j] >= 0)
+              used[p.req[static_cast<size_t>(t)]].insert(s.ids[static_cast<size_t>(t) * K + j]);
+      for (const auto& [q, set] : used) {
+        int n = 0;
+        for (int t = 0; t < p.T; ++t) n += p.pos[static_cast<size_t>(t)] >= 0 && p.req[static_cast<size_t>(t)] == q;
+        const int g = dgpp::expert_share_guarantee(bk.first, bk.second, n);
+        require(static_cast<int>(set.size()) <= std::max(bk.first, std::max(n * g, K)), label + ": over budget");
+      }
+      // Padding rows are exactly the router's.
+      for (int t = 0; t < p.T; ++t)
+        if (p.pos[static_cast<size_t>(t)] < 0)
+          for (int j = 0; j < K; ++j)
+            require(s.ids[static_cast<size_t>(t) * K + j] == r.h_ids[static_cast<size_t>(t) * K + j],
+                    label + ": a padding row moved");
+    }
+    // A budget of every expert, and one row, change nothing.
+    for (const int budget : {E, K * p.T}) {
+      if (budget > E) continue;
+      const ShareResult s = share_run(cfg, p, r, budget, 4);
+      require(s.ids == r.h_ids && std::memcmp(s.w.data(), r.h_w.data(), r.h_w.size() * 4) == 0,
+              std::string(cases[ci].name) + ": a no-op budget moved a route");
+    }
+  }
+  std::printf("[ .. ] share oracle: %ld rows changed, %ld holes over all cases\n", changed_rows, hole_slots);
+  require(changed_rows > 0 && hole_slots > 0, "the cases never exercised a change or a hole");
+  // Without request ids every live row is one request: the 4 x 8 pass then
+  // couples its requests, and matches the oracle given no request ids.
+  {
+    const SharePass p = share_pass(4, 8, {5, 6});
+    const ShareRouted r = share_route(cfg, p, 4100, dg.as<uint16_t>());
+    const ShareResult s = share_run(cfg, p, r, 16, 4, /*with_requests=*/false);
+    std::vector<float> probs = s.probs;
+    for (float& v : probs)
+      if (std::isnan(v)) v = 0.f;
+    std::vector<int32_t> ids = r.h_ids;
+    std::vector<float> w = r.h_w;
+    dgpp::expert_share_reference(r.h_biased.data(), probs.data(), p.T, E, K, 16, 4, p.pos.data(), nullptr, true, 1.f,
+                                 ids.data(), w.data());
+    require(s.ids == ids && std::memcmp(s.w.data(), w.data(), w.size() * 4) == 0, "no request ids: the oracle differs");
+  }
+}
+
+DGPP_TEST(qwen_moe_share_routes_replay_in_a_graph_and_time) {
+  MoeConfig cfg = SharedExpertMoeLayer::routed_config(2560, 640, 512, 10, true);
+  const int E = cfg.n_experts, K = cfg.top_k, H = cfg.hidden;
+  const std::vector<uint16_t> gate = random_bf16_normal(903, static_cast<int64_t>(E) * H, 0.04f);
+  DevBuf dg(gate.size() * 2);
+  dg.upload(gate.data(), gate.size() * 2);
+  const SharePass p = share_pass(1, 8);
+  const ShareRouted r = share_route(cfg, p, 4200, dg.as<uint16_t>());
+  const ShareResult eager = share_run(cfg, p, r, 16, 4);
+  // The graph: the routes restored, then the step, replayed twice.
+  DevBuf ids(r.h_ids.size() * 4), w(r.h_w.size() * 4);
+  cudaStream_t st = test_stream();
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  DGPP_CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  DGPP_CUDA_OK(cudaMemcpyAsync(ids.p, r.ids.p, ids.bytes, cudaMemcpyDeviceToDevice, st));
+  DGPP_CUDA_OK(cudaMemcpyAsync(w.p, r.w.p, w.bytes, cudaMemcpyDeviceToDevice, st));
+  dgpp::launch_moe_share_routes(r.biased.as<float>(), ids.as<int32_t>(), w.as<float>(), r.pos.as<int64_t>(),
+                                r.req.as<int32_t>(), cfg, 16, 4, p.T, st);
+  DGPP_CUDA_OK(cudaStreamEndCapture(st, &graph));
+  DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+  for (int rep = 0; rep < 2; ++rep) {
+    DGPP_CUDA_OK(cudaGraphLaunch(exec, st));
+    DGPP_CUDA_OK(cudaStreamSynchronize(st));
+    std::vector<int32_t> gi(r.h_ids.size());
+    std::vector<float> gw(r.h_w.size());
+    ids.download(gi.data(), gi.size() * 4);
+    w.download(gw.data(), gw.size() * 4);
+    require(gi == eager.ids && std::memcmp(gw.data(), eager.w.data(), gw.size() * 4) == 0,
+            "the graph replay differs from the eager step");
+  }
+  int changed = 0;
+  for (int t = 0; t < p.T; ++t)
+    changed += !std::equal(eager.ids.begin() + t * K, eager.ids.begin() + (t + 1) * K, r.h_ids.begin() + t * K);
+  std::printf("[ .. ] share T=8 one request budget 16 keep 4: %d of 8 rows changed\n", changed);
+  DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+  DGPP_CUDA_OK(cudaGraphDestroy(graph));
+  // The step's time at T = 8, one request: back to back on the stream, and
+  // 48 steps (a pass's layers) recorded in one graph. The routes are
+  // rewritten in place, so later steps see shared routes: the selection
+  // still runs in full (its early exits need n * top_k <= budget).
+  cudaEvent_t a, b;
+  DGPP_CUDA_OK(cudaEventCreate(&a));
+  DGPP_CUDA_OK(cudaEventCreate(&b));
+  const auto step = [&] {
+    dgpp::launch_moe_share_routes(r.biased.as<float>(), ids.as<int32_t>(), w.as<float>(), r.pos.as<int64_t>(),
+                                  r.req.as<int32_t>(), cfg, 16, 4, p.T, st);
+  };
+  for (int i = 0; i < 20; ++i) step();
+  constexpr int kIters = 480;
+  DGPP_CUDA_OK(cudaEventRecord(a, st));
+  for (int i = 0; i < kIters; ++i) step();
+  DGPP_CUDA_OK(cudaEventRecord(b, st));
+  DGPP_CUDA_OK(cudaEventSynchronize(b));
+  float ms = 0.f;
+  DGPP_CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+  const double us_stream = 1000.0 * ms / kIters;
+  DGPP_CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  for (int i = 0; i < 48; ++i) step();
+  DGPP_CUDA_OK(cudaStreamEndCapture(st, &graph));
+  DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+  DGPP_CUDA_OK(cudaGraphLaunch(exec, st));
+  DGPP_CUDA_OK(cudaEventRecord(a, st));
+  for (int i = 0; i < 10; ++i) DGPP_CUDA_OK(cudaGraphLaunch(exec, st));
+  DGPP_CUDA_OK(cudaEventRecord(b, st));
+  DGPP_CUDA_OK(cudaEventSynchronize(b));
+  DGPP_CUDA_OK(cudaEventElapsedTime(&ms, a, b));
+  const double us_graph = 1000.0 * ms / (10 * 48);
+  std::printf("[ .. ] share step T=8 E=512 K=10: %.2f us a launch on the stream, %.2f us a node in a graph\n",
+              us_stream, us_graph);
+  DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+  DGPP_CUDA_OK(cudaGraphDestroy(graph));
+  DGPP_CUDA_OK(cudaEventDestroy(a));
+  DGPP_CUDA_OK(cudaEventDestroy(b));
+}
+
+// The decode layer with sharing on: each row of the output is the plain
+// decode's whenever its route stayed (the slot chain is per row), a changed
+// row differs, every value is finite over a NaN-poisoned slot scratch (the
+// holes run nothing and add nothing), padding rows stay zero, and the
+// routes in the trace are the share step's (holes as -1).
+DGPP_TEST(qwen_moe_share_decode_layer_keeps_unchanged_rows_bitwise) {
+  for (const int tokens : {8, 12}) {
+    // Sixty-four experts: past the twenty candidates, so a row can run out
+    // of set members and leave holes.
+    SmallCase c = SmallCase::make(tokens, 5000 + tokens, 256, 128, 128, 64);
+    const int H = c.cfg.hidden, K = c.cfg.top_k;
+    dgpp::CublasLtGemm gemm;
+    SharedExpertMoeLayer layer(c.dev, c.cfg, gemm, tokens, /*decode_slots=*/16);
+    DevBuf out(static_cast<size_t>(tokens) * H * 2);
+    cudaStream_t st = test_stream();
+    // Two requests, slot-major, the last row of each padding.
+    std::vector<int64_t> pos(static_cast<size_t>(tokens));
+    std::vector<int32_t> req(static_cast<size_t>(tokens));
+    for (int t = 0; t < tokens; ++t) {
+      const int half = tokens / 2;
+      pos[static_cast<size_t>(t)] = (t % half == half - 1) ? -1 : 50 + t % half;
+      req[static_cast<size_t>(t)] = t < half ? 1 : 0;
+    }
+    DevBuf dpos(pos.size() * 8), dreq(req.size() * 4);
+    dpos.upload(pos.data(), pos.size() * 8);
+    dreq.upload(req.data(), req.size() * 4);
+    std::vector<int32_t> trace_ids(static_cast<size_t>(tokens) * K), plain_ids(trace_ids.size());
+    std::vector<float> trace_w(trace_ids.size());
+    int32_t* pin_ids = nullptr;
+    float* pin_w = nullptr;
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&pin_ids), trace_ids.size() * 4, cudaHostAllocDefault));
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&pin_w), trace_ids.size() * 4, cudaHostAllocDefault));
+    dgpp::MoeTraceStaging trace;
+    trace.ids = pin_ids;
+    trace.weights = pin_w;
+    const auto run = [&](bool share) {
+      // Poison the slot scratch: a hole's down row must not reach the sum.
+      DGPP_CUDA_OK(cudaMemset(const_cast<float*>(layer.routed().decode_slot_down()), 0xFF,
+                              static_cast<size_t>(16) * (K + 1) * H * 4));
+      layer.enqueue_decode(c.dx.as<uint16_t>(), out.as<uint16_t>(), tokens, st, -1, &trace, dpos.as<int64_t>(),
+                           share ? dreq.as<int32_t>() : nullptr);
+      DGPP_CUDA_OK(cudaStreamSynchronize(st));
+      std::vector<uint16_t> got(static_cast<size_t>(tokens) * H);
+      out.download(got.data(), got.size() * 2);
+      return got;
+    };
+    const std::vector<uint16_t> plain = run(false);
+    std::copy(pin_ids, pin_ids + plain_ids.size(), plain_ids.begin());
+    layer.routed().set_expert_share(4, 1);  // E = 64, K = 4: the tightest budget
+    const std::vector<uint16_t> shared = run(true);
+    std::copy(pin_ids, pin_ids + trace_ids.size(), trace_ids.begin());
+    std::copy(pin_w, pin_w + trace_w.size(), trace_w.begin());
+    const std::vector<uint16_t> no_requests = run(false);  // the opt-out: no request rows, the router's routes
+    require(no_requests == plain, "a call without request rows took expert sharing");
+    int changed = 0, holes = 0;
+    for (int t = 0; t < tokens; ++t) {
+      const bool moved = !std::equal(trace_ids.begin() + t * K, trace_ids.begin() + (t + 1) * K,
+                                     plain_ids.begin() + t * K);
+      for (int j = 0; j < K; ++j) holes += trace_ids[static_cast<size_t>(t) * K + j] < 0;
+      const bool same = std::equal(shared.begin() + static_cast<long>(t) * H, shared.begin() + static_cast<long>(t + 1) * H,
+                                   plain.begin() + static_cast<long>(t) * H);
+      for (int h = 0; h < H; ++h)
+        require(std::isfinite(dgpp::bf16_bits_to_float(shared[static_cast<size_t>(t) * H + h])),
+                "a non-finite output: a hole leaked its scratch");
+      if (pos[static_cast<size_t>(t)] < 0) {
+        require(!moved, "a padding row's route moved");
+        for (int h = 0; h < H; ++h) require(shared[static_cast<size_t>(t) * H + h] == 0, "a padding row is not zero");
+        continue;
+      }
+      if (!moved) require(same, "row " + std::to_string(t) + ": an unchanged route changed its output");
+      else require(!same, "row " + std::to_string(t) + ": a changed route left its output bitwise");
+      changed += moved;
+    }
+    std::printf("[ .. ] share decode layer tokens=%d: %d rows re-routed, %d holes\n", tokens, changed, holes);
+    require(changed > 0 && holes > 0, "the tight budget changed no route or left no hole");
+    layer.routed().set_expert_share(0, 4);
+    require(run(true) == plain, "budget 0 is not the plain decode");
+    cudaFreeHost(pin_ids);
+    cudaFreeHost(pin_w);
+  }
+}
+
+DGPP_TEST(qwen_moe_share_rejects_bad_settings) {
+  MoeConfig cfg = SharedExpertMoeLayer::routed_config(256, 128, 16, 4, true);
+  SmallCase c = SmallCase::make(2, 77);
+  dgpp::CublasLtGemm gemm;
+  SharedExpertMoeLayer layer(c.dev, c.cfg, gemm, 2, 8);
+  for (const auto& bk : std::vector<std::pair<int, int>>{{3, 2}, {17, 2}, {8, 0}, {8, 5}}) {
+    bool threw = false;
+    try {
+      layer.routed().set_expert_share(bk.first, bk.second);
+    } catch (const std::invalid_argument& e) {
+      threw = std::string(e.what()).find("expert_share") != std::string::npos;
+    }
+    require(threw, "budget " + std::to_string(bk.first) + " keep " + std::to_string(bk.second) +
+                       " accepted or the error does not name the key");
+  }
+  (void)cfg;
+}

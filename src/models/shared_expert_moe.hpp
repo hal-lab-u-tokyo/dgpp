@@ -79,8 +79,11 @@ class SharedExpertMoeLayer {
   // host round-trip; table_slot >= 0 reads a graph slot's prepared table),
   // then the BF16 shared expert and the single rounding — bitwise
   // enqueue() at the same routing. tokens <= decode_slots.
+  // share_requests: the rows' request ids for expert sharing
+  // (MoeLayer::enqueue_decode_f32; null = the router's routes).
   void enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
-                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr, const int64_t* positions = nullptr);
+                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr, const int64_t* positions = nullptr,
+                      const int32_t* share_requests = nullptr);
   // The prefill path (Q7): the routed chain device-segmented on the
   // tensor-core kernel (the slice's 32/64 scale grid included, no host
   // round-trip), then the BF16 shared expert and the one rounding.

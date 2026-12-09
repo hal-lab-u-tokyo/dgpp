@@ -1,4 +1,5 @@
 #include "models/moe_layer.hpp"
+#include "models/expert_share.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1581,18 +1582,41 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
 
 void MoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
                                  int tokens, MoeTraceStaging* trace,
-                                 cudaStream_t stream, int table_slot, const int64_t* positions) {
+                                 cudaStream_t stream, int table_slot, const int64_t* positions,
+                                 const int32_t* share_requests) {
   if (!has_shared())
     throw std::logic_error(
         "MoeLayer: enqueue_decode needs the shared expert in the chain "
         "(enqueue_decode_f32 runs the routed chain alone)");
-  enqueue_decode_impl(hidden, out, nullptr, tokens, trace, stream, table_slot, true, positions);
+  enqueue_decode_impl(hidden, out, nullptr, tokens, trace, stream, table_slot, true, positions, share_requests);
 }
 
 void MoeLayer::enqueue_decode_f32(const uint16_t* hidden, float* out,
                                      int tokens, MoeTraceStaging* trace,
-                                     cudaStream_t stream, int table_slot, bool accumulate, const int64_t* positions) {
-  enqueue_decode_impl(hidden, nullptr, out, tokens, trace, stream, table_slot, accumulate, positions);
+                                     cudaStream_t stream, int table_slot, bool accumulate, const int64_t* positions,
+                                     const int32_t* share_requests) {
+  enqueue_decode_impl(hidden, nullptr, out, tokens, trace, stream, table_slot, accumulate, positions,
+                      share_requests);
+}
+
+void MoeLayer::set_expert_share(int budget, int keep) {
+  if (budget == 0) {
+    share_budget_ = 0;
+    return;
+  }
+  const int E = cfg_.n_experts, K = cfg_.top_k;
+  if (cfg_.router_mode != MoeRouterMode::SoftmaxTopk)
+    throw std::invalid_argument("MoeLayer: expert sharing needs the softmax router");
+  if (E > 512 || K > kExpertShareCandidates)
+    throw std::invalid_argument("MoeLayer: expert sharing needs n_experts <= 512 and top_k <= 20");
+  if (budget < K || budget > E)
+    throw std::invalid_argument("expert_share must be 0 (off) or in [top_k, n_experts] = [" + std::to_string(K) +
+                                ", " + std::to_string(E) + "], got " + std::to_string(budget));
+  if (keep < 1 || keep > K)
+    throw std::invalid_argument("expert_share_keep must be in [1, top_k] = [1, " + std::to_string(K) + "], got " +
+                                std::to_string(keep));
+  share_budget_ = budget;
+  share_keep_ = keep;
 }
 
 // A one-row decode launch with the shared expert in its slots reads the
@@ -1646,7 +1670,8 @@ bool MoeLayer::shared_lane_takes(bool with_shared, int tokens) const {
 void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
                                       float* out_f32, int tokens,
                                       MoeTraceStaging* trace, cudaStream_t stream,
-                                      int table_slot, bool accumulate, const int64_t* positions) {
+                                      int table_slot, bool accumulate, const int64_t* positions,
+                                      const int32_t* share_requests) {
   step_timing::Scope tick(step_timing::kMoe);
   if (tokens <= 0) return;
   const bool with_shared = out_bf16 != nullptr;
@@ -1712,6 +1737,13 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   // 1. Router, dots and selection in one launch — ids ASCENDING per row,
   //    on device.
   route(hidden, tokens, stream, d_router_counters_);
+  // 1b. Expert sharing (set_expert_share; the caller's request rows): each
+  //     request's routes re-selected onto the budget. One row alone never
+  //     changes (its own top-k is within any budget), and a multi-row launch
+  //     always takes the slot order below, which skips the route holes.
+  if (share_budget_ > 0 && share_requests != nullptr && tokens > 1)
+    launch_moe_share_routes(d_biased_, d_ids_, d_weights_, positions, share_requests, cfg_, share_budget_,
+                            share_keep_, tokens, stream);
   if (shared_lane) {
     const QuantMatrix& g = w_.shared[0];
     const QuantMatrix& u = w_.shared[1];

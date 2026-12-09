@@ -144,16 +144,31 @@ class MoeLayer {
   // table_slot >= 0 is capture mode: the kernels read graph slot's OWN
   // device table, uploaded beforehand by prepare_graph_table() — no
   // upload node is recorded, so a replay moves no table bytes at all.
+  // share_requests (int32 [tokens] request ids on the device, nullable):
+  // with an expert-share budget set (set_expert_share), the call's rows are
+  // re-routed per request after the router (launch_moe_share_routes); null
+  // keeps the router's routes (the caller's opt-out — prefill, draft layers).
   void enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
                       MoeTraceStaging* trace, cudaStream_t stream,
-                      int table_slot = -1, const int64_t* positions = nullptr);
+                      int table_slot = -1, const int64_t* positions = nullptr,
+                      const int32_t* share_requests = nullptr);
   // The decode fast path's ROUTED chain alone, handed back unrounded in
   // fp32 (out [tokens, hidden]) — the Qwen decode (its BF16 shared expert
   // continues the chain, models/shared_expert_moe.cpp). Bitwise enqueue_f32
   // at the same routing. Works without a shared expert.
   void enqueue_decode_f32(const uint16_t* hidden, float* out, int tokens,
                           MoeTraceStaging* trace, cudaStream_t stream,
-                          int table_slot = -1, bool accumulate = true, const int64_t* positions = nullptr);
+                          int table_slot = -1, bool accumulate = true, const int64_t* positions = nullptr,
+                          const int32_t* share_requests = nullptr);
+  // Expert sharing on the decode path (models/expert_share.hpp; lossy,
+  // engine.expert_share): budget 0 turns it off; otherwise a request's
+  // rows of an enqueue_decode given share_requests use at most about
+  // `budget` distinct experts, each row keeping up to `keep` of its own
+  // first choices. Needs the softmax router; budget in [top_k, n_experts],
+  // keep in [1, top_k]. A changed row's unfilled slots carry id -1 (weight
+  // 0) in the routes and traces.
+  void set_expert_share(int budget, int keep);
+  int expert_share_budget() const { return share_budget_; }
   // The routed chain's per-slot down outputs (slot layout tokens *
   // (top_k + 1)) and the router weights of the most recent decode enqueue,
   // for a consumer that folds the accumulation itself (accumulate = false).
@@ -272,7 +287,8 @@ class MoeLayer {
   // full chain with the shared expert) / out_f32 (the routed chain) is set.
   void enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
                            float* out_f32, int tokens, MoeTraceStaging* trace,
-                           cudaStream_t stream, int table_slot, bool accumulate = true, const int64_t* positions = nullptr);
+                           cudaStream_t stream, int table_slot, bool accumulate = true, const int64_t* positions = nullptr,
+                           const int32_t* share_requests = nullptr);
   // The eager paths' expert-table upload: fills the ring's next pinned
   // entry with every routed expert's three views (and the shared expert's
   // three after them when with_shared) and copies it to d_dst on stream —
@@ -314,6 +330,8 @@ class MoeLayer {
   const int32_t* hash_tid2eid_ = nullptr;
   const int64_t* hash_tokens_ = nullptr;
   int hash_vocab_ = 0;
+  int share_budget_ = 0;  // set_expert_share: 0 = off
+  int share_keep_ = 4;
 
   MoeWeights w_;
   MoeConfig cfg_;
