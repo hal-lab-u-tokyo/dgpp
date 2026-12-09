@@ -331,6 +331,12 @@ struct ClusterConfig {
     bool l2_prefetch_merge = true;
     bool dflash_draft_batch = true;
     int dflash_depth = 0;
+    // Expert sharing (models/expert_share.hpp; lossy, opt-in): the
+    // per-request expert budget of the target's decode / verify passes, 0 =
+    // off; the family checks it against its top_k and expert count
+    // (Qwen3.8-Flash-Next only). keep: the per-row guarantee's ceiling.
+    int expert_share = 0;
+    int expert_share_keep = 4;
     // The confidence-scheduled verify depth (engine/verify_schedule.hpp,
     // 2026-09-14; needs mtp and a family with a confidence head — DSpark):
     // a step verifies only the leading drafts whose prefix survival beats

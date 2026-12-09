@@ -12,6 +12,16 @@ project procedures and design guidance live in `docs/`.
   its token rows in rank order and shares the combined BF16 rows. A single
   request uses the existing replicated collective at every speculative
   depth. The option defaults to `false`.
+- `engine.expert_share` (`--expert-share`), **lossy and off by default**:
+  Qwen3.8-Flash-Next's decode and verify passes can route each request's
+  rows onto a budget of distinct experts per MoE layer (budgeted expert
+  selection after Hibana, arXiv 2611.10469). A row keeps up to
+  `engine.expert_share_keep` (default 4) of its own first choices, the
+  experts the request's rows agree on fill the rest of the budget, and a
+  slot left without an expert is skipped by the expert kernels. Prefill,
+  the MTP draft layer and one-row steps keep the router's routes, and each
+  request has its own budget. Transcripts differ from the exact model
+  whenever a route moves; other families refuse a nonzero value.
 
 ## v0.3.4 — 2026-12-06
 
